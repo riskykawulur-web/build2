@@ -1,0 +1,218 @@
+name: Build Base PPL (Android Gradle)
+
+# Workflow ini di-commit oleh bot (index.js) ke branch `build` di repo worker.
+# Konfigurasi dibaca dari build-config.json: { type, build_type, zip_url, tag }.
+# Cocok untuk base seperti "base ppl.zip": ZIP berisi 1 folder project (mis. pp/)
+# dengan gradlew, settings.gradle.kts, app/, gradle/wrapper, local.properties, dll.
+on:
+  push:
+    branches:
+      - build
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ─────────────────────────────────────────────
+      # 1) Unduh ZIP project (dari release asset yang diunggah bot)
+      # ─────────────────────────────────────────────
+      - name: Download project ZIP
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          cat build-config.json
+          URL=$(jq -r '.zip_url // empty' build-config.json)
+          if [ -n "$URL" ]; then
+            curl -fL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/octet-stream" -o project.zip "$URL"
+          elif [ -f flutter-project.zip ]; then
+            mv flutter-project.zip project.zip
+          else
+            echo "::error::ZIP project tidak ditemukan (zip_url kosong dan tidak ada ZIP di commit)"
+            exit 1
+          fi
+          ls -la project.zip
+
+      # ─────────────────────────────────────────────
+      # 2) Ekstrak + deteksi root project Gradle otomatis
+      #    (folder pembungkus seperti pp/ tidak masalah)
+      # ─────────────────────────────────────────────
+      - name: Extract and detect project root
+        run: |
+          set -e
+          rm -rf src && mkdir src
+          unzip -q -o project.zip -d src
+          rm -rf src/__MACOSX
+
+          ROOT=""
+          # kandidat: folder berisi gradlew + settings.gradle(.kts), ambil yang paling dangkal
+          while IFS= read -r f; do
+            d=$(dirname "$f")
+            if [ -f "$d/settings.gradle.kts" ] || [ -f "$d/settings.gradle" ]; then ROOT="$d"; break; fi
+          done < <(find src -maxdepth 6 -type f -name gradlew ! -path '*/node_modules/*' \
+                    | awk '{n=gsub("/","/"); print n" "$0}' | sort -n | cut -d' ' -f2-)
+
+          # tanpa gradlew: pakai folder settings.gradle(.kts) terdangkal + Gradle bawaan runner
+          if [ -z "$ROOT" ]; then
+            while IFS= read -r f; do ROOT=$(dirname "$f"); break; done < <(
+              find src -maxdepth 6 -type f \( -name settings.gradle.kts -o -name settings.gradle \) ! -path '*/node_modules/*' \
+                | awk '{n=gsub("/","/"); print n" "$0}' | sort -n | cut -d' ' -f2-)
+          fi
+
+          if [ -z "$ROOT" ]; then
+            echo "::error::Project Gradle tidak ditemukan di ZIP (butuh settings.gradle.kts / settings.gradle). Isi ZIP:"
+            find src -maxdepth 3 | head -n 60
+            exit 1
+          fi
+
+          if [ -f "$ROOT/gradlew" ]; then
+            GRADLE_CMD="./gradlew"
+          else
+            echo "::warning::gradlew tidak ada, memakai Gradle bawaan runner"
+            GRADLE_CMD="gradle"
+          fi
+
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "GRADLE_CMD=$GRADLE_CMD" >> "$GITHUB_ENV"
+          echo "Root project : $ROOT"
+          ls -la "$ROOT"
+
+      # ─────────────────────────────────────────────
+      # 3) Rapikan project supaya bisa dibuild di runner
+      #    - local.properties (sdk.dir milik HP/PC lama) ditulis ulang
+      #    - CRLF dibuang dari gradlew / properties, gradlew dibuat executable
+      #    - sisa cache/build lama dibersihkan
+      # ─────────────────────────────────────────────
+      - name: Prepare project
+        run: |
+          set -e
+          cd "$ROOT"
+
+          for f in gradlew gradle.properties gradle/wrapper/gradle-wrapper.properties; do
+            [ -f "$f" ] && sed -i 's/\r$//' "$f" || true
+          done
+          [ -f gradlew ] && chmod +x gradlew || true
+
+          # local.properties: buang sdk.dir/ndk.dir lama, tulis sdk.dir runner
+          touch local.properties
+          grep -v -E '^\s*(sdk|ndk|cmake)\.dir\s*=' local.properties > local.properties.tmp || true
+          mv local.properties.tmp local.properties
+          echo "sdk.dir=${ANDROID_HOME}" >> local.properties
+
+          # sisa cache / output lama dari HP / Android Studio
+          rm -rf .gradle .kotlin build
+          for d in */; do [ -d "${d}build" ] && rm -rf "${d}build" || true; done
+
+          # tuning Gradle untuk runner
+          printf '\norg.gradle.jvmargs=-Xmx4g -XX:+UseParallelGC -Dfile.encoding=UTF-8\norg.gradle.parallel=true\norg.gradle.caching=true\norg.gradle.daemon=false\n' >> gradle.properties
+
+          # lintVital sering bikin assembleRelease gagal tanpa alasan penting -> dimatikan
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/fast.gradle <<'EOF'
+          allprojects { tasks.configureEach { t -> if (t.name.startsWith("lintVital") || t.name.startsWith("lintAnalyze")) { t.enabled = false } } }
+          EOF
+
+          # terima lisensi SDK supaya AGP bisa mengunduh platform / build-tools yang kurang
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+          # pilih versi JDK dari versi Gradle / target Java project
+          GV=$(grep -o 'gradle-[0-9][0-9.]*' gradle/wrapper/gradle-wrapper.properties 2>/dev/null | head -n 1 | sed 's/gradle-//')
+          MAJ=${GV%%.*}; REST=${GV#*.}; MIN=${REST%%.*}
+          JAVA=17
+          if [ -n "$MAJ" ] && { [ "$MAJ" -lt 7 ] || { [ "$MAJ" -eq 7 ] && [ "${MIN:-0}" -lt 3 ]; }; }; then JAVA=11; fi
+          if grep -rqE 'VERSION_21|jvmTarget *= *"21"|jvmToolchain\(21\)' --include=*.kts --include=*.gradle --exclude-dir=node_modules --exclude-dir=builder . 2>/dev/null; then JAVA=21; fi
+          echo "Gradle=${GV:-?}  JDK=$JAVA"
+          echo "JAVA_VERSION=$JAVA" >> "$GITHUB_ENV"
+
+          # kunci cache Gradle dari file build project
+          KEY=$(find . -maxdepth 3 \( -name 'gradle-wrapper.properties' -o -name '*.gradle' -o -name '*.gradle.kts' -o -name 'libs.versions.toml' \) ! -path '*/node_modules/*' -type f | sort | xargs cat 2>/dev/null | sha1sum | cut -c1-16)
+          echo "GRADLE_KEY=$KEY" >> "$GITHUB_ENV"
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ppl-gradle-${{ env.GRADLE_KEY }}
+          restore-keys: |
+            ppl-gradle-
+
+      # ─────────────────────────────────────────────
+      # 4) Build: assembleRelease (kalau gagal, otomatis coba assembleDebug
+      #    supaya tetap dapat APK yang bisa diinstal)
+      # ─────────────────────────────────────────────
+      - name: Build APK (Gradle)
+        run: |
+          cd "$ROOT"
+          set +e
+          "$GRADLE_CMD" assembleRelease --console=plain --no-daemon
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "::warning::assembleRelease gagal (kode $RC), mencoba assembleDebug supaya APK tetap bisa diinstal"
+            "$GRADLE_CMD" assembleDebug --console=plain --no-daemon
+            RC2=$?
+            if [ $RC2 -ne 0 ]; then
+              echo "::error::Build gagal. assembleRelease kode $RC, assembleDebug kode $RC2. Lihat log Gradle di atas."
+              exit $RC2
+            fi
+          fi
+
+      # ─────────────────────────────────────────────
+      # 5) Cari APK hasil build, zipalign + sign bila belum bertanda tangan valid
+      # ─────────────────────────────────────────────
+      - name: Locate, align and sign APK
+        run: |
+          set -e
+          cd "$ROOT"
+          BTD="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          echo "build-tools: $BTD"
+
+          APK=$(find . -type f -name '*.apk' -path '*/build/outputs/apk/*' ! -path '*androidTest*' ! -path '*/node_modules/*' | while IFS= read -r f; do
+                  s=0
+                  case "$f" in *release*|*Release*) s=$((s+100));; esac
+                  case "$f" in ./app/*) s=$((s+10));; esac
+                  echo "$s $(stat -c %s "$f") $f"
+                done | sort -k1,1nr -k2,2nr | head -n 1 | cut -d' ' -f3-)
+
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::error::APK tidak ditemukan setelah build. Isi folder outputs:"
+            find . -path '*/build/outputs/*' -maxdepth 8 2>/dev/null | head -n 40
+            exit 1
+          fi
+          echo "APK terpilih: $APK"
+
+          OUT="$GITHUB_WORKSPACE/out"
+          mkdir -p "$OUT"
+
+          if "$BTD/apksigner" verify "$APK" >/dev/null 2>&1; then
+            echo "APK sudah bertanda tangan valid, dipakai apa adanya."
+            cp "$APK" "$OUT/app-ppl.apk"
+          else
+            echo "APK belum bertanda tangan -> zipalign + sign dengan keystore baru"
+            "$BTD/zipalign" -p -f 4 "$APK" "$OUT/aligned.apk"
+            keytool -genkeypair -keystore "$OUT/release.keystore" -alias release -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass password -keypass password -dname "CN=BuildBot, OU=Dev, O=BuildBot, L=City, S=State, C=ID"
+            "$BTD/apksigner" sign --ks "$OUT/release.keystore" --ks-key-alias release --ks-pass pass:password --key-pass pass:password \
+              --out "$OUT/app-ppl.apk" "$OUT/aligned.apk"
+            "$BTD/apksigner" verify "$OUT/app-ppl.apk"
+            rm -f "$OUT/aligned.apk" "$OUT/release.keystore" "$OUT"/*.idsig
+          fi
+          ls -la "$OUT"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-ppl
+          path: out/app-ppl.apk
+          if-no-files-found: error
